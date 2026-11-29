@@ -199,7 +199,7 @@ export default function App() {
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [showAdminPanel, setShowAdminPanel] = useState(false);
   const [isPreviewPendingScreen, setIsPreviewPendingScreen] = useState(false);
-  const [adminTab, setAdminTab] = useState<'pending' | 'active' | 'add'>('pending');
+  const [adminTab, setAdminTab] = useState<'pending' | 'active' | 'rejected' | 'add'>('pending');
   const [adminSearchQuery, setAdminSearchQuery] = useState('');
   const [pendingPeriods, setPendingPeriods] = useState<Record<string, '1m' | '6m' | '1y' | 'lifetime'>>({});
   const [isApproving, setIsApproving] = useState<string | null>(null);
@@ -262,6 +262,10 @@ export default function App() {
 
   const pendingUsers = useMemo(() => {
     return whitelist.filter(u => u.status === 'pending');
+  }, [whitelist]);
+
+  const rejectedUsers = useMemo(() => {
+    return whitelist.filter(u => u.status === 'rejected');
   }, [whitelist]);
 
   const activeUsers = useMemo(() => {
@@ -769,9 +773,14 @@ export default function App() {
     setIsRejecting(email);
     const path = `whitelist/${email}`;
     try {
-      await deleteDoc(doc(db, 'whitelist', email));
+      // نحتفظ بالسجل بحالة «مرفوض» (بدل حذفه) حتى لا يعود المستخدم كطلب جديد تلقائياً
+      await updateDoc(doc(db, 'whitelist', email), {
+        status: 'rejected',
+        isFrozen: false,
+        rejectedAt: serverTimestamp()
+      });
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
+      handleFirestoreError(error, OperationType.UPDATE, path);
     } finally {
       setIsRejecting(null);
     }
@@ -1578,11 +1587,12 @@ export default function App() {
             <ShieldAlert size={40} />
           </div>
           
-          <h1 className="text-2xl font-bold text-slate-800 mb-4 font-sans tracking-tight">الدخول غير مصرح به</h1>
+          <h1 className="text-2xl font-bold text-slate-800 mb-4 font-sans tracking-tight">{userApprovalStatus === 'rejected' ? 'تم رفض طلب الانضمام' : 'الدخول غير مصرح به'}</h1>
           
           <p className="text-slate-500 text-sm mb-8 leading-relaxed px-4">
-            عذراً، هذا البريد الإلكتروني غير مضاف في قائمة المصرح لهم بالدخول أو تم رفض الطلب.
-            يرجى التواصل مع مسؤول النظام لطلب صلاحية الوصول.
+            {userApprovalStatus === 'rejected'
+              ? 'عذراً، تم رفض طلب انضمامك لهذا النظام. إن كنت تعتقد أن هذا خطأ، يرجى التواصل مع مسؤول النظام.'
+              : 'عذراً، هذا البريد الإلكتروني غير مضاف في قائمة المصرح لهم بالدخول أو تم رفض الطلب. يرجى التواصل مع مسؤول النظام لطلب صلاحية الوصول.'}
           </p>
 
           <div className="bg-slate-50 rounded-2xl p-6 mb-8 border border-slate-100/80 group transition-all hover:bg-slate-100/50 duration-500 text-center">
@@ -1813,10 +1823,10 @@ export default function App() {
               </div>
 
               {/* Navigation Tabs */}
-              <div className="flex border-b border-slate-100 bg-slate-50/70 p-1.5 gap-1 shrink-0">
+              <div className="flex border-b border-slate-100 bg-slate-50/70 p-1.5 gap-1 shrink-0 overflow-x-auto">
                 <button
                   onClick={() => setAdminTab('pending')}
-                  className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 ${
+                  className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
                     adminTab === 'pending'
                       ? 'bg-white text-indigo-600 shadow-sm border border-slate-200/60'
                       : 'text-slate-500 hover:text-slate-800 hover:bg-white/50'
@@ -1833,7 +1843,7 @@ export default function App() {
 
                 <button
                   onClick={() => setAdminTab('active')}
-                  className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 ${
+                  className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
                     adminTab === 'active'
                       ? 'bg-white text-indigo-600 shadow-sm border border-slate-200/60'
                       : 'text-slate-500 hover:text-slate-800 hover:bg-white/50'
@@ -1847,8 +1857,23 @@ export default function App() {
                 </button>
 
                 <button
+                  onClick={() => setAdminTab('rejected')}
+                  className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                    adminTab === 'rejected'
+                      ? 'bg-white text-indigo-600 shadow-sm border border-slate-200/60'
+                      : 'text-slate-500 hover:text-slate-800 hover:bg-white/50'
+                  }`}
+                >
+                  <UserX size={14} />
+                  <span>المرفوضين</span>
+                  <span className="bg-slate-100 text-slate-600 text-[10px] font-black px-1.5 py-0.2 rounded-full">
+                    {rejectedUsers.length}
+                  </span>
+                </button>
+
+                <button
                   onClick={() => setAdminTab('add')}
-                  className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 ${
+                  className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
                     adminTab === 'add'
                       ? 'bg-white text-indigo-600 shadow-sm border border-slate-200/60'
                       : 'text-slate-500 hover:text-slate-800 hover:bg-white/50'
@@ -1957,7 +1982,7 @@ export default function App() {
                                 onClick={() => rejectUser(item.email)}
                                 disabled={isRejecting === item.email}
                                 className="h-9 px-3.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-100 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-all disabled:opacity-50"
-                                title="رفض وحذف الطلب"
+                                title="رفض الطلب"
                               >
                                 {isRejecting === item.email ? (
                                   <div className="w-3.5 h-3.5 border-2 border-red-600 border-t-transparent rounded-full animate-spin" />
@@ -2090,6 +2115,110 @@ export default function App() {
                 </div>
               )}
 
+              {/* Tab: Rejected Users */}
+              {adminTab === 'rejected' && (
+                <div className="flex-1 overflow-auto p-5 space-y-4 custom-scrollbar">
+                  <div className="flex items-center justify-between mb-2">
+                    <p className="text-xs font-black text-slate-700">الطلبات المرفوضة ({rejectedUsers.length}):</p>
+                    <button 
+                      onClick={fetchWhitelist}
+                      className="p-1 text-slate-400 hover:text-indigo-600 transition-colors" 
+                      title="تحديث"
+                    >
+                      <RefreshCw size={14} />
+                    </button>
+                  </div>
+
+                  {rejectedUsers.length === 0 ? (
+                    <div className="text-center py-16 px-4">
+                      <div className="w-16 h-16 bg-slate-50 text-slate-400 rounded-2xl flex items-center justify-center mx-auto mb-4 border border-slate-100">
+                        <UserX size={32} />
+                      </div>
+                      <h4 className="font-bold text-slate-800 text-sm mb-1">لا توجد طلبات مرفوضة</h4>
+                      <p className="text-xs text-slate-400 max-w-[220px] mx-auto">
+                        الطلبات التي ترفضها تظهر هنا، ويمكنك قبولها لاحقاً أو حذف سجلها.
+                      </p>
+                    </div>
+                  ) : (
+                    rejectedUsers.map((item) => {
+                      const selectedPeriod = pendingPeriods[item.email] || '1m';
+                      return (
+                        <div key={item.email} className="p-4 bg-red-50/30 border border-red-100 rounded-2xl shadow-sm space-y-3.5">
+                          <div className="flex items-start gap-3">
+                            {item.photoURL ? (
+                              <img src={item.photoURL} alt="" className="w-10 h-10 rounded-xl object-cover ring-1 ring-red-100 shrink-0" />
+                            ) : (
+                              <div className="w-10 h-10 bg-red-100 text-red-700 rounded-xl flex items-center justify-center font-bold text-sm shrink-0">
+                                {(item.name || item.email)[0].toUpperCase()}
+                              </div>
+                            )}
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-2">
+                                <p className="text-sm font-black text-slate-800 truncate">{item.name || 'مستخدم'}</p>
+                                <span className="bg-red-100 text-red-700 text-[9px] font-black px-2 py-0.5 rounded-full border border-red-200">
+                                  مرفوض
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-600 font-mono truncate">{item.email}</p>
+                              <p className="text-[10px] text-slate-400 mt-0.5">
+                                وقت الطلب: {item.createdAt?.seconds ? new Date(item.createdAt.seconds * 1000).toLocaleString('ar-EG') : 'غير معروف'}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="bg-white p-3 rounded-xl border border-red-100 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-600">مدة الاشتراك:</span>
+                              <select
+                                value={selectedPeriod}
+                                onChange={(e) => {
+                                  setPendingPeriods(prev => ({
+                                    ...prev,
+                                    [item.email]: e.target.value as any
+                                  }));
+                                }}
+                                className="h-8 px-2.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 bg-slate-50 focus:ring-2 focus:ring-indigo-500 outline-none"
+                              >
+                                <option value="1m">شهر واحد (30 يوم)</option>
+                                <option value="6m">6 أشهر (180 يوم)</option>
+                                <option value="1y">سنة كاملة (365 يوم)</option>
+                                <option value="lifetime">مدى الحياة (مفتوح)</option>
+                              </select>
+                            </div>
+
+                            <div className="flex items-center gap-2 pt-1">
+                              <button
+                                onClick={() => approveUser(item.email, selectedPeriod)}
+                                disabled={isApproving === item.email}
+                                className="flex-1 h-9 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
+                              >
+                                {isApproving === item.email ? (
+                                  <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                                ) : (
+                                  <>
+                                    <Check size={14} />
+                                    <span>قبول وتفعيل</span>
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => setEmailToDelete(item.email)}
+                                className="h-9 px-3.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-100 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-all"
+                                title="حذف السجل"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
               {/* Tab 3: Add User Manually */}
               {adminTab === 'add' && (
                 <div className="flex-1 overflow-auto p-6 space-y-4 custom-scrollbar">
@@ -2214,7 +2343,7 @@ export default function App() {
               <p className="text-slate-500 text-sm mb-8 leading-relaxed px-4">
                 هل أنت متأكد من حذف الحساب <br/>
                 <span className="font-bold text-red-600 text-base block mt-1 dir-ltr">({emailToDelete})</span>
-                <span className="block mt-2 text-xs opacity-70">سيتم منعه من الدخول للنظام نهائياً.</span>
+                <span className="block mt-2 text-xs opacity-70">سيُحذف سجله، وإذا سجّل الدخول مرة أخرى سيظهر كطلب انضمام جديد.</span>
               </p>
               
               <div className="flex flex-col gap-3">
