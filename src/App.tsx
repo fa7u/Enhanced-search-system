@@ -50,7 +50,9 @@ import {
   Sparkles,
   AlertCircle,
   Eye,
-  ArrowLeft
+  ArrowLeft,
+  Building2,
+  ChevronDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { initializeApp } from 'firebase/app';
@@ -164,6 +166,18 @@ const parseAmount = (value: unknown): number => {
   return parseFloat(cleaned);
 };
 
+// اسم مجموعة العقار: الاسم قبل أول رقم أو فاصل (/ - \\)، مثل
+// "الادريس قرطبة- 428/10/أ" و "الادريس قرطبة 428" => "الادريس قرطبة"
+const getGroupName = (value: unknown): string => {
+  const raw = toLatinDigits(String(value ?? ''));
+  const cut = raw.split(/[\/\\\-\u2013\u2014\d]/)[0];
+  const name = cut.replace(/[.:،,؛;()\[\]]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (name) return name;
+  const whole = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return whole ? 'غير محدد' : 'غير محدد';
+};
+const getGroupKey = (name: string) => normalizeArabic(name).replace(/\s+/g, ' ').trim();
+
 // تحويل تاريخ انتهاء الاشتراك (Timestamp أو تاريخ) إلى milliseconds
 const expiryToMs = (expiry: any): number | null => {
   if (!expiry) return null;
@@ -229,8 +243,83 @@ export default function App() {
   const [isModified, setIsModified] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const [selectedGroup, setSelectedGroup] = useState<string | null>(null);
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [groupSearch, setGroupSearch] = useState('');
+  const [groupSort, setGroupSort] = useState<'name' | 'unfollowed'>('unfollowed');
+  const groupMenuRef = useRef<HTMLDivElement>(null);
+
+  // عمود العقار
+  const propertyCol = useMemo<string | null>(
+    () => headers.find((h: string) => h.trim() === 'العقار') || headers.find((h: string) => h.includes('عقار')) || null,
+    [headers]
+  );
+
+  // تجميع الصفوف حسب اسم العقار (بدون الأرقام وبدون حساسية للحروف)
+  type GroupInfo = { key: string; name: string; indices: number[] };
+  type GroupStat = { key: string; name: string; total: number; followed: number; unfollowed: number };
+  const groups = useMemo<Map<string, GroupInfo>>(() => {
+    const map = new Map<string, GroupInfo>();
+    if (!propertyCol) return map;
+    data.forEach((row, index) => {
+      const name = getGroupName(row[propertyCol]);
+      const key = getGroupKey(name);
+      const g = map.get(key);
+      if (g) g.indices.push(index);
+      else map.set(key, { key, name, indices: [index] });
+    });
+    return map;
+  }, [data, propertyCol]);
+
+  // أي تغيير على الصف (ملاحظة/تسوية/تعديل) = تمت متابعته
+  const groupStats = useMemo<GroupStat[]>(() => {
+    const list: GroupStat[] = Array.from(groups.values()).map((g: GroupInfo) => {
+      let followed = 0;
+      g.indices.forEach(i => { if (paidRows.has(i) || modifiedRows.has(i)) followed++; });
+      return { key: g.key, name: g.name, total: g.indices.length, followed, unfollowed: g.indices.length - followed };
+    });
+    return list;
+  }, [groups, paidRows, modifiedRows]);
+
+  const visibleGroups = useMemo<GroupStat[]>(() => {
+    const q = normalizeArabic(groupSearch.trim());
+    const list = groupStats.filter((g: GroupStat) => !q || getGroupKey(g.name).includes(q));
+    list.sort((a: GroupStat, b: GroupStat) =>
+      groupSort === 'unfollowed'
+        ? (b.unfollowed - a.unfollowed) || a.name.localeCompare(b.name, 'ar')
+        : a.name.localeCompare(b.name, 'ar')
+    );
+    return list;
+  }, [groupStats, groupSearch, groupSort]);
+
+  const currentGroup = selectedGroup ? groupStats.find((g: GroupStat) => g.key === selectedGroup) || null : null;
+
+  useEffect(() => {
+    if (!groupMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (groupMenuRef.current && !groupMenuRef.current.contains(e.target as Node)) setGroupMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setGroupMenuOpen(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [groupMenuOpen]);
+
+  // إذا اختفت المجموعة المختارة (ملف جديد) نلغي التحديد
+  useEffect(() => {
+    if (selectedGroup && !groups.has(selectedGroup)) setSelectedGroup(null);
+  }, [groups, selectedGroup]);
+
   const searchResults = useMemo(() => {
     let results = data.map((row, index) => ({ row, index }));
+
+    if (selectedGroup && groups.has(selectedGroup)) {
+      const set = new Set(groups.get(selectedGroup)!.indices);
+      results = results.filter(({ index }) => set.has(index));
+    }
     
     if (searchQuery.trim()) {
       const query = normalizeArabic(searchQuery.trim());
@@ -241,7 +330,7 @@ export default function App() {
       });
     }
     return results;
-  }, [data, searchQuery]);
+  }, [data, searchQuery, selectedGroup, groups]);
 
   const filteredItems = useMemo(() => {
     if (filterType === 'all') {
@@ -288,7 +377,7 @@ export default function App() {
       return s.includes('تصفيه'); // After normalization 'تصفية' becomes 'تصفيه'
     };
 
-    const isSearching = searchQuery.trim() !== '' || filterType !== 'all';
+    const isSearching = searchQuery.trim() !== '' || filterType !== 'all' || selectedGroup !== null;
     // Use indexed items to avoid repeated findIndex calls
     const currentItems = isSearching ? filteredItems : data.map((row, index) => ({ row, index }));
     
@@ -360,7 +449,7 @@ export default function App() {
       remainingCol,
       counts
     };
-  }, [data, searchResults, filteredItems, headers, searchQuery, filterType, paidRows, modifiedRows]);
+  }, [data, searchResults, filteredItems, headers, searchQuery, filterType, selectedGroup, paidRows, modifiedRows]);
 
   // Initialize IndexedDB and load saved data
   useEffect(() => {
@@ -374,6 +463,7 @@ export default function App() {
         setModifiedRows(new Set());
         setIsModified(false);
         setSearchQuery('');
+        setSelectedGroup(null);
         return;
       }
 
@@ -1068,6 +1158,7 @@ export default function App() {
         if (jsonData.length > 0) {
           const newHeaders = Object.keys(jsonData[0]);
           setHeaders(newHeaders);
+          setSelectedGroup(null);
           setData(jsonData);
           setOriginalData(JSON.parse(JSON.stringify(jsonData)));
           setPaidRows(new Set());
@@ -1092,6 +1183,7 @@ export default function App() {
     setHeaders([]);
     setSearchQuery('');
     setFilterType('all');
+    setSelectedGroup(null);
     setFileName(null);
     setPaidRows(new Set());
     setModifiedRows(new Set());
@@ -1119,7 +1211,7 @@ export default function App() {
     const locale = 'ar-EG';
     
     // 1. Decide which data set to export
-    const hasActiveFilter = searchQuery.trim() !== '' || filterType !== 'all';
+    const hasActiveFilter = searchQuery.trim() !== '' || filterType !== 'all' || selectedGroup !== null;
     const isExportAll = forceAll || !hasActiveFilter;
     
     // Use indexed items for efficiency and correctness
@@ -2639,6 +2731,87 @@ export default function App() {
             )}
           </div>
 
+          {/* Property Group Filter */}
+          {fileName && !isLoading && propertyCol && groupStats.length > 0 && (
+            <div className="relative -mt-2" ref={groupMenuRef}>
+              <button
+                onClick={() => setGroupMenuOpen(o => !o)}
+                className={`w-full h-12 px-4 rounded-2xl bg-white shadow-md flex items-center justify-between gap-3 text-sm font-bold transition-all border ${selectedGroup ? 'border-indigo-300 text-indigo-700' : 'border-transparent text-slate-600 hover:border-slate-200'}`}
+                aria-expanded={groupMenuOpen}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Building2 size={18} className="text-indigo-500 shrink-0" />
+                  <span className="truncate">{currentGroup ? currentGroup.name : 'تصفية حسب العقار'}</span>
+                  {!currentGroup && (
+                    <span className="text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full">{groupStats.length} عقار</span>
+                  )}
+                </span>
+                <span className="flex items-center gap-2 shrink-0">
+                  {currentGroup && (
+                    <span
+                      role="button"
+                      onClick={(e) => { e.stopPropagation(); setSelectedGroup(null); }}
+                      className="p-1 rounded-lg hover:bg-slate-100 text-slate-400"
+                      title="إلغاء التصفية"
+                    >
+                      <X size={16} />
+                    </span>
+                  )}
+                  <ChevronDown size={18} className={`text-slate-400 transition-transform ${groupMenuOpen ? 'rotate-180' : ''}`} />
+                </span>
+              </button>
+
+              {groupMenuOpen && (
+                <div className="absolute z-40 mt-2 w-full bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
+                  <div className="p-3 border-b border-slate-100 flex flex-col gap-2">
+                    <input
+                      autoFocus
+                      type="text"
+                      value={groupSearch}
+                      onChange={(e) => setGroupSearch(e.target.value)}
+                      placeholder="ابحث عن عقار..."
+                      className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
+                    />
+                    <div className="flex items-center gap-2 text-[11px] font-bold">
+                      <span className="text-slate-400">ترتيب:</span>
+                      <button onClick={() => setGroupSort('unfollowed')} className={`px-2.5 py-1 rounded-lg ${groupSort === 'unfollowed' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500'}`}>الأكثر لم يُتابع</button>
+                      <button onClick={() => setGroupSort('name')} className={`px-2.5 py-1 rounded-lg ${groupSort === 'name' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-500'}`}>أبجدي</button>
+                    </div>
+                  </div>
+                  <div className="max-h-72 overflow-auto custom-scrollbar">
+                    <button
+                      onClick={() => { setSelectedGroup(null); setGroupMenuOpen(false); }}
+                      className={`w-full px-4 py-2.5 text-right text-sm flex items-center justify-between hover:bg-slate-50 ${!selectedGroup ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-600'}`}
+                    >
+                      <span>كل العقارات</span>
+                      <span className="text-[11px] text-slate-400">{data.length} وحدة</span>
+                    </button>
+                    {visibleGroups.map((g: GroupStat) => (
+                      <button
+                        key={g.key}
+                        onClick={() => { setSelectedGroup(g.key); setGroupMenuOpen(false); setGroupSearch(''); }}
+                        className={`w-full px-4 py-2.5 text-right text-sm flex items-center justify-between gap-3 hover:bg-slate-50 border-t border-slate-50 ${selectedGroup === g.key ? 'bg-indigo-50 text-indigo-700 font-bold' : 'text-slate-700'}`}
+                      >
+                        <span className="truncate">{g.name}</span>
+                        <span className="flex items-center gap-2 shrink-0 text-[11px]">
+                          <span className="text-slate-400">{g.total} وحدة</span>
+                          {g.unfollowed === 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">اكتملت</span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">{g.unfollowed} لم تُتابع</span>
+                          )}
+                        </span>
+                      </button>
+                    ))}
+                    {visibleGroups.length === 0 && (
+                      <p className="px-4 py-6 text-center text-sm text-slate-400">لا توجد عقارات مطابقة</p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Results Container */}
           <div className="flex-1 flex flex-col gap-6 overflow-hidden min-h-[500px]">
             {isLoading ? (
@@ -2677,6 +2850,28 @@ export default function App() {
               </div>
             ) : (
               <div className="flex flex-col gap-6 flex-1 overflow-hidden">
+                {currentGroup && (
+                  <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-4 flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <div className="flex items-center gap-2 font-bold text-slate-800">
+                        <Building2 size={18} className="text-indigo-500" />
+                        {currentGroup.name}
+                      </div>
+                      <div className="flex items-center gap-4 text-xs font-bold">
+                        <span className="text-slate-500">الوحدات: {currentGroup.total}</span>
+                        <span className="text-amber-600">لم تُتابع: {currentGroup.unfollowed}</span>
+                        <span className="text-emerald-600">تمت متابعتها: {currentGroup.followed}</span>
+                      </div>
+                    </div>
+                    <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-500 transition-all"
+                        style={{ width: `${Math.round((currentGroup.followed / Math.max(currentGroup.total, 1)) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 {/* Search Results Header */}
                 <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 px-2">
                   <div className="flex-1">
@@ -2892,6 +3087,11 @@ export default function App() {
                                     ) : (
                                       <div className="flex items-start justify-between gap-2">
                                         <span>{highlightText(String(row[header] || '-'), searchQuery)}</span>
+                                        {header === propertyCol && (
+                                          <span className={`shrink-0 text-[9px] px-1.5 py-0.5 rounded-full font-bold ${(isPaid || isModifiedRow) ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                                            {(isPaid || isModifiedRow) ? 'تمت المتابعة' : 'لم تُتابع'}
+                                          </span>
+                                        )}
                                         {isNoteColumn && (
                                           <Info size={12} className="text-slate-300 mt-1 flex-shrink-0 opacity-0 group-hover:opacity-100 transition-opacity" />
                                         )}
