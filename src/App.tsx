@@ -141,12 +141,36 @@ interface DataRow {
 
 type FilterType = 'all' | 'paid' | 'modified' | 'normal';
 
+// تحويل الأرقام العربية-الهندية والفارسية إلى لاتينية (٠١٢ → 012) وفواصلها
+const toLatinDigits = (str: string) =>
+  str
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0))
+    .replace(/\u066B/g, '.')
+    .replace(/\u066C/g, ',');
+
 const normalizeArabic = (str: string) => {
-  return str
+  return toLatinDigits(str)
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '') // التشكيل والتطويل
     .replace(/[أإآ]/g, 'ا')
     .replace(/ة/g, 'ه')
     .replace(/ى/g, 'ي')
     .toLowerCase();
+};
+
+// قراءة مبلغ من خلية (يدعم الأرقام العربية-الهندية)
+const parseAmount = (value: unknown): number => {
+  const cleaned = toLatinDigits(String(value ?? '')).replace(/[^0-9.-]+/g, '');
+  return parseFloat(cleaned);
+};
+
+// تحويل تاريخ انتهاء الاشتراك (Timestamp أو تاريخ) إلى milliseconds
+const expiryToMs = (expiry: any): number | null => {
+  if (!expiry) return null;
+  if (typeof expiry.toDate === 'function') return expiry.toDate().getTime();
+  if (typeof expiry.seconds === 'number') return expiry.seconds * 1000;
+  const t = new Date(expiry).getTime();
+  return isNaN(t) ? null : t;
 };
 
 interface WhitelistUser {
@@ -181,6 +205,7 @@ export default function App() {
   const [isApproving, setIsApproving] = useState<string | null>(null);
   const [isRejecting, setIsRejecting] = useState<string | null>(null);
   const [frozenReason, setFrozenReason] = useState<'manual' | 'expired' | null>(null);
+  const [subscriptionExpiryMs, setSubscriptionExpiryMs] = useState<number | null>(null);
   const [whitelist, setWhitelist] = useState<WhitelistUser[]>([]);
   const [newEmail, setNewEmail] = useState('');
   const [newName, setNewName] = useState('');
@@ -267,8 +292,9 @@ export default function App() {
     const amountKeywords = ['مبلغ', 'المبلغ', 'قيمة', 'القيمة', 'amount', 'total', 'price', 'السعر'];
     const remainingKeywords = ['متبقي', 'المتبقي', 'باقي', 'الباقي', 'remaining', 'balance', 'left'];
 
-    const amountCol = headers.find(h => amountKeywords.some(k => h.toLowerCase().includes(k)));
+    // نحدد عمود المتبقي أولاً ونستثنيه من عمود المبلغ (مثل «المبلغ المتبقي» الذي يحتوي كلمة «مبلغ»)
     const remainingCol = headers.find(h => remainingKeywords.some(k => h.toLowerCase().includes(k)));
+    const amountCol = headers.find(h => h !== remainingCol && amountKeywords.some(k => h.toLowerCase().includes(k)));
 
     let totalAmount = 0;
     let totalRemaining = 0;
@@ -283,11 +309,11 @@ export default function App() {
       const isLiquidation = Object.values(row).some(val => checkLiquidation(val));
 
       if (amountCol) {
-        const val = parseFloat(String(row[amountCol]).replace(/[^0-9.-]+/g, ''));
+        const val = parseAmount(row[amountCol]);
         if (!isNaN(val)) totalAmount += val;
       }
       if (remainingCol) {
-        const val = parseFloat(String(row[remainingCol]).replace(/[^0-9.-]+/g, ''));
+        const val = parseAmount(row[remainingCol]);
         if (!isNaN(val)) {
           totalRemaining += val;
           
@@ -308,7 +334,7 @@ export default function App() {
     paidRows.forEach(idx => {
       const row = data[idx];
       if (row && remainingCol) {
-        const val = parseFloat(String(row[remainingCol]).replace(/[^0-9.-]+/g, ''));
+        const val = parseAmount(row[remainingCol]);
         if (!isNaN(val)) totalSettledGlobal += val;
       }
     });
@@ -419,15 +445,12 @@ export default function App() {
   useEffect(() => {
     const findEmail = (u: any) => {
       if (!u) return null;
-      console.log("Detecting email for user:", u.uid);
       if (u.email) {
-        console.log("Primary email found:", u.email);
         return u.email;
       }
       if (u.providerData && u.providerData.length > 0) {
         for (const p of u.providerData) {
           if (p.email) {
-            console.log("Provider email found:", p.email);
             return p.email;
           }
         }
@@ -440,7 +463,6 @@ export default function App() {
       setUser(currentUser);
       if (currentUser) {
         const detectedEmail = findEmail(currentUser);
-        console.log("Auth event triggered. Email detected:", detectedEmail);
         await checkAuthorization(detectedEmail || '');
       } else {
         setIsAuthorized(null);
@@ -480,11 +502,12 @@ export default function App() {
           const expiry = data.subscriptionExpiry;
           const now = new Date();
           const hasExpired = expiry && (expiry.toDate ? expiry.toDate() : new Date(expiry.seconds * 1000)) < now;
+          setSubscriptionExpiryMs(expiryToMs(expiry));
 
           if (data.isFrozen || hasExpired) {
             setIsFrozen(true);
             setFrozenReason(hasExpired ? 'expired' : 'manual');
-            clearLocalData();
+            clearLocalState();
           } else {
             setIsFrozen(false);
             setFrozenReason(null);
@@ -504,6 +527,26 @@ export default function App() {
 
     return () => unsubscribe();
   }, [user]);
+
+  // تجميد تلقائي عند انتهاء الاشتراك أثناء الجلسة (يعتمد على ساعة الجهاز)
+  useEffect(() => {
+    if (!isAuthorized || isFrozen || !subscriptionExpiryMs) return;
+    const check = () => {
+      if (Date.now() >= subscriptionExpiryMs) {
+        setIsFrozen(true);
+        setFrozenReason('expired');
+        clearLocalState();
+      }
+    };
+    check();
+    const timer = setInterval(check, 60000);
+    return () => clearInterval(timer);
+  }, [isAuthorized, isFrozen, subscriptionExpiryMs]);
+
+  // منع ظهور بيانات محفوظة لمستخدم مجمد (قد تُحمَّل من التخزين المحلي بعد التجميد)
+  useEffect(() => {
+    if (isFrozen && (data.length > 0 || fileName)) clearLocalState();
+  }, [isFrozen, data, fileName]);
 
   // Real-time listener for Admin: automatic sync of pending & active users
   useEffect(() => {
@@ -525,9 +568,8 @@ export default function App() {
   const checkAuthorization = async (rawEmail: string) => {
     setIsCheckingAuth(true);
     setIsAdmin(false); 
+    setSubscriptionExpiryMs(null);
     const email = rawEmail?.trim()?.toLowerCase() || '';
-    console.log("--- AUTHORIZATION START ---");
-    console.log("Target Email:", email || "NO_EMAIL");
     
     if (!email) {
       console.error("Auth Fail: Email is missing");
@@ -554,7 +596,6 @@ export default function App() {
         currentUser.uid === 'acCG3siZciQkWN7jRj5FXwGtDCf2' ||
         currentUser.uid === 'kQhokyxqh6avfQBvtFb2NDTmx4n1'
       ) {
-        console.log("Owner admin detected");
         setIsAdmin(true);
         setIsAuthorized(true);
         setUserApprovalStatus('active');
@@ -571,7 +612,6 @@ export default function App() {
         const whitelistData = whitelistSnap.data();
         const status = whitelistData.status || 'active'; // Backward compatibility: existing users default to active!
         setUserApprovalStatus(status);
-        console.log("User record found with status:", status);
 
         if (status === 'pending') {
           setIsAuthorized(false);
@@ -582,12 +622,12 @@ export default function App() {
           const expiry = whitelistData.subscriptionExpiry;
           const now = new Date();
           const hasExpired = expiry && (expiry.toDate ? expiry.toDate() : new Date(expiry.seconds * 1000)) < now;
+          setSubscriptionExpiryMs(expiryToMs(expiry));
 
           if (whitelistData.isFrozen || hasExpired) {
-            console.log("User is frozen or expired. Clearing local data and blocking access to upload.");
             setIsFrozen(true);
             setFrozenReason(hasExpired ? 'expired' : 'manual');
-            clearLocalData(); 
+            clearLocalState();
           } else {
             setIsFrozen(false);
             setFrozenReason(null);
@@ -597,7 +637,6 @@ export default function App() {
         }
       } else {
         // 3. New User Auto-Registration with status: 'pending'
-        console.log("New user detected. Creating pending registration in Firestore:", email);
         const newRecord = {
           email: email,
           name: currentUser.displayName || email.split('@')[0],
@@ -613,7 +652,6 @@ export default function App() {
 
         try {
           await setDoc(whitelistRef, newRecord);
-          console.log("Auto-registration document created in Firestore successfully.");
         } catch (setErr) {
           console.warn("Auto-registration setDoc note:", setErr);
         }
@@ -627,7 +665,6 @@ export default function App() {
       setUserApprovalStatus('pending');
     } finally {
       setIsCheckingAuth(false);
-      console.log("--- AUTHORIZATION END ---");
     }
   };
 
@@ -645,11 +682,9 @@ export default function App() {
       return;
     }
     setIsLoadingAuth(true);
-    console.log("Initiating login sequence...");
     try {
       const provider = getGoogleProvider();
       const result = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
-      console.log("Login successful for:", result.user.email);
     } catch (error: any) {
       if (error.code === 'auth/popup-closed-by-user' || error.code === 'auth/cancelled-by-user') {
         console.warn('Login flow cancelled by user');
@@ -662,7 +697,6 @@ export default function App() {
       }
     } finally {
       setIsLoadingAuth(false);
-      console.log("Login sequence concluded.");
     }
   };
 
@@ -675,14 +709,14 @@ export default function App() {
     }
   };
 
-  const clearLocalData = () => {
+  // مسح الحالة من الذاكرة فقط؛ لا يحذف الملف المحفوظ في المتصفح (يعود للمستخدم عند التفعيل)
+  const clearLocalState = () => {
     setData([]);
     setHeaders([]);
     setFileName(null);
     setPaidRows(new Set());
     setModifiedRows(new Set());
     setIsModified(false);
-    removeFromDB();
   };
 
   // User Approval & Whitelist Management Functions
@@ -953,12 +987,6 @@ export default function App() {
   const updateNote = (originalIdx: number, header: string, newValue: string) => {
     if (!isAuthorized) return;
     
-    // 1. Check if value is empty - ignore update if it is
-    if (!newValue.trim()) {
-      setEditingCell(null);
-      return;
-    }
-
     // 2. Update data immediately
     const nextData = [...data];
     nextData[originalIdx] = { ...nextData[originalIdx], [header]: newValue };
@@ -1023,7 +1051,10 @@ export default function App() {
         const wb = XLSX.read(bstr, { type: 'binary' });
         const wsname = wb.SheetNames[0];
         const ws = wb.Sheets[wsname];
-        const jsonData = XLSX.utils.sheet_to_json<DataRow>(ws);
+        // defval: '' يضمن ظهور كل الأعمدة حتى لو كانت خلايا الصف الأول فارغة
+        const rawRows = XLSX.utils.sheet_to_json<DataRow>(ws, { defval: '' });
+        // تجاهل صف الملخص الذي يضيفه التصدير حتى لا يُحسب كسجل عند إعادة رفع الملف
+        const jsonData = rawRows.filter((r: DataRow) => !Object.values(r).some(v => String(v).startsWith('--- الملخص')));
         
         if (jsonData.length > 0) {
           const newHeaders = Object.keys(jsonData[0]);
@@ -1103,11 +1134,11 @@ export default function App() {
       const isLiquidation = rowStr.includes('تصفيه');
 
       if (totals.amountCol) {
-        const val = parseFloat(String(row[totals.amountCol]).replace(/[^0-9.-]+/g, ''));
+        const val = parseAmount(row[totals.amountCol]);
         if (!isNaN(val)) exportAmount += val;
       }
       if (totals.remainingCol) {
-        const val = parseFloat(String(row[totals.remainingCol]).replace(/[^0-9.-]+/g, ''));
+        const val = parseAmount(row[totals.remainingCol]);
         if (!isNaN(val)) {
           exportRemaining += val;
           // Only add to summary if this row is marked as settled/paid
