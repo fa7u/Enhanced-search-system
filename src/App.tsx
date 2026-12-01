@@ -1076,9 +1076,11 @@ export default function App() {
       } else {
         next.add(originalIdx);
       }
-      setIsModified(true);
+      // الزر يختفي إذا ألغيت التسوية ولم يبقَ أي تعديل أو تسوية في الملف
+      const stillModified = next.size > 0 || modifiedRows.size > 0;
+      setIsModified(stillModified);
       // Persist immediately
-      saveToDB(data, headers, fileName || '', Array.from(next) as number[], Array.from(modifiedRows) as number[], true, originalData);
+      saveToDB(data, headers, fileName || '', Array.from(next) as number[], Array.from(modifiedRows) as number[], stillModified, originalData);
       return next;
     });
   };
